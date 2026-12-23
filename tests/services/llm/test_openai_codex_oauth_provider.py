@@ -769,3 +769,34 @@ async def test_request_codex_forwards_usage_event_from_sse(
     assert events and events[0][0] == "usage"
     assert events[0][1]["prompt_tokens"] == 7
     assert events[0][1]["completion_tokens"] == 3
+
+
+@pytest.mark.asyncio
+async def test_request_codex_uses_configured_stream_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sse = 'data: {"type":"response.completed","response":{"status":"completed"}}\n\n'
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, content=sse.encode(), headers={"content-type": "text/event-stream"}
+        )
+
+    captured: list[Any] = []
+    real_client = httpx.AsyncClient
+
+    def fake_client(**kw: Any) -> httpx.AsyncClient:
+        captured.append(kw.get("timeout"))
+        return real_client(transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", fake_client)
+    monkeypatch.setattr(module, "get_stream_idle_timeout_seconds", lambda: 345)
+
+    await module._request_codex(CODEX_RESPONSES_URL, {}, {}, verify=True)
+
+    assert len(captured) == 1
+    assert isinstance(captured[0], httpx.Timeout)
+    assert captured[0].read == 345.0
+    assert captured[0].connect == 30.0
+    assert captured[0].write == 60.0
+    assert captured[0].pool == 30.0
