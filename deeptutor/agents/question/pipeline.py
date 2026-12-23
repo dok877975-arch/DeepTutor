@@ -68,6 +68,9 @@ from deeptutor.runtime.agentic import (
     run_agentic_loop,
     run_labeled_step,
 )
+from deeptutor.runtime.agentic import (
+    labeled_step as _labeled_step,
+)
 from deeptutor.runtime.agentic.labels import find_inline_labels
 from deeptutor.runtime.agentic.messages import assistant_message
 from deeptutor.runtime.agentic.tool_dispatch import (
@@ -1921,6 +1924,7 @@ class QuestionPipeline:
             usage=self.usage,
             final_meta=final_meta,
             eager_sub_trace=eager_sub_trace,
+            transport_retry_delays=_labeled_step.DEFAULT_TRANSPORT_RETRY_DELAYS,
         )
 
     # ------------------------------------------------------------------

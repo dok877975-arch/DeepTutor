@@ -87,6 +87,7 @@ class OpenAICodexProvider(LLMProvider):
 
         service = get_codex_oauth_service()
         async with service.inference_guard():
+            saw_content = False
             try:
                 token = await self._load_token()
                 service.validate_runtime_profile(token, model_slug, reasoning_effort)
@@ -101,6 +102,13 @@ class OpenAICodexProvider(LLMProvider):
                 )
                 usage: dict[str, int] = {}
 
+                async def _track_content_delta(text: str) -> None:
+                    nonlocal saw_content
+                    if text:
+                        saw_content = True
+                    if on_content_delta is not None:
+                        await on_content_delta(text)
+
                 def _collect_provider_event(kind: str, payload: dict[str, Any]) -> None:
                     if kind == "usage" and payload:
                         usage.update(payload)
@@ -111,7 +119,7 @@ class OpenAICodexProvider(LLMProvider):
                         headers,
                         body,
                         verify=not disable_ssl_verify_enabled(),
-                        on_content_delta=on_content_delta,
+                        on_content_delta=_track_content_delta if on_content_delta else None,
                         on_provider_event=_collect_provider_event,
                     )
                 except CodexHTTPError as exc:
@@ -153,7 +161,10 @@ class OpenAICodexProvider(LLMProvider):
                     # Preserve a structured retry signal without exposing the
                     # URL, proxy, response body, or token-bearing request.
                     logger.warning("Codex transport request failed: {}", type(exc).__name__)
-                    raise LLMProviderTransportError("Codex transport request failed.") from exc
+                    raise LLMProviderTransportError(
+                        "Codex transport request failed.",
+                        partial_response=saw_content,
+                    ) from exc
                 # The user-facing text stays generic so upstream payloads never
                 # leak, but an operator still needs the real cause in the log.
                 logger.exception("Codex request failed")

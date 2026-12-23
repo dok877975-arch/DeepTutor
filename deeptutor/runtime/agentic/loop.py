@@ -28,6 +28,7 @@ from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from deeptutor.runtime.agentic import labeled_step as _labeled_step
 from deeptutor.runtime.agentic.labeled_step import LabeledStepResult, run_labeled_step
 from deeptutor.runtime.agentic.labels import LABEL_UNKNOWN, find_inline_labels
 from deeptutor.runtime.agentic.messages import (
@@ -261,6 +262,7 @@ async def run_agentic_loop(
             final_meta=final_meta if stream_body_live else None,
             eager_sub_trace=eager_sub_trace,
             implicit_think_label=implicit_think_label,
+            transport_retry_delays=_labeled_step.DEFAULT_TRANSPORT_RETRY_DELAYS,
         )
         iterations_run += 1
 
