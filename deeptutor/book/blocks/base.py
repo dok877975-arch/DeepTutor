@@ -132,7 +132,13 @@ def _classify_failure(message: str) -> str:
     # which appears in ordinary usage payloads.
     if "<think" in lower or "reasoning_content" in lower or "system prompt" in lower:
         return "prompt_leak"
-    if "api" in lower or "llm" in lower or "provider" in lower:
+    if (
+        "api" in lower
+        or "llm" in lower
+        or "provider" in lower
+        or "transport request failed" in lower
+        or "connect call failed" in lower
+    ):
         return "provider_error"
     return "generator_error"
 

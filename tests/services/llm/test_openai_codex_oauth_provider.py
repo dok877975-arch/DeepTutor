@@ -800,3 +800,33 @@ async def test_request_codex_uses_configured_stream_idle_timeout(
     assert captured[0].connect == 30.0
     assert captured[0].write == 60.0
     assert captured[0].pool == 30.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat_with_retry", "chat_stream_with_retry"])
+async def test_codex_retries_transient_transport_error_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+) -> None:
+    service = FakeCodexService()
+    attempts = 0
+
+    async def flaky_request(*_args: Any, **_kwargs: Any) -> tuple[str, list[Any], str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete body")
+        return "recovered", [], "stop"
+
+    monkeypatch.setattr(module, "get_codex_oauth_service", lambda: service)
+    monkeypatch.setattr(module, "_request_codex", flaky_request)
+
+    provider = OpenAICodexProvider()
+    result = await getattr(provider, method)(
+        messages=[{"role": "user", "content": "hello"}],
+        retry_delays=(0.001,),
+    )
+
+    assert attempts == 2
+    assert result.finish_reason == "stop"
+    assert result.content == "recovered"

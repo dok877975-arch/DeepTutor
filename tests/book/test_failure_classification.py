@@ -11,3 +11,10 @@ def test_stalled_stream_is_a_timeout() -> None:
 
 def test_not_installed_is_not_a_timeout() -> None:
     assert _classify_failure("claude-agent-sdk is not installed.") != "timeout"
+
+
+def test_transport_request_failure_is_a_provider_error() -> None:
+    assert (
+        _classify_failure("figure generation failed: Codex transport request failed.")
+        == "provider_error"
+    )
