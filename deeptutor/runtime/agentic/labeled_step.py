@@ -33,8 +33,10 @@ Returns the resolved label, the accumulated post-label text (with provider
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+import logging
 import re
 from typing import Any
 
@@ -61,9 +63,17 @@ from deeptutor.services.llm.request_compat import (
     is_reasoning_effort_tools_incompatible,
     is_stream_options_unsupported,
     is_tool_schema_unsupported,
+    is_transient_transport_error,
     without_reasoning_effort,
 )
 from deeptutor.services.llm.stream_timeout import get_stream_idle_timeout_seconds
+
+logger = logging.getLogger(__name__)
+
+# Pre-output transport retry backoff shared by agentic loops and pipelines.
+# Covers transient TLS/proxy drops without duplicating output once any delta
+# has reached the stream.
+DEFAULT_TRANSPORT_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
 
 # Reasoning models (Qwen, Deepseek-R1 via certain proxies, etc.) sometimes
 # inline a literal ``<think>...</think>`` block in the content stream before
@@ -162,6 +172,7 @@ async def run_labeled_step(
     eager_sub_trace: bool = False,
     implicit_think_label: str | None = None,
     use_short_final_idle_timeout: bool = True,
+    transport_retry_delays: Sequence[float] = (),
 ) -> LabeledStepResult:
     """Drive one streaming LLM call under the label protocol.
 
@@ -514,102 +525,135 @@ async def run_labeled_step(
             raise
 
     idle_timeout_s = get_stream_idle_timeout_seconds()
-    try:
-        response_stream = await asyncio.wait_for(_create_response_stream(), timeout=idle_timeout_s)
-    except asyncio.TimeoutError:
-        raise LLMProviderTransportError("The model provider connection timed out.") from None
-    try:
-        stream_iter = response_stream.__aiter__()
-        while True:
-            timeout: float = idle_timeout_s
-            if finish_reason_seen:
-                if usage is not None and usage_seen is None and not usage_trailer_waited:
-                    timeout = _USAGE_TRAILER_GRACE_TIMEOUT_S
-                    usage_trailer_waited = True
-                else:
-                    break
-            elif use_short_final_idle_timeout and label in final_labels and final_content_seen:
-                timeout = _FINAL_LABEL_IDLE_TIMEOUT_S
+    retry_delays = tuple(float(delay) for delay in transport_retry_delays if float(delay) > 0)
+    for attempt in range(len(retry_delays) + 1):
+        response_stream: Any = None
+        emitted_any = False
+        try:
             try:
-                chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=timeout)
-            except StopAsyncIteration:
-                break
-            except asyncio.TimeoutError:
-                # Terminal enough for the chat UI: the model already sent a
-                # final-label answer (or an explicit finish_reason), but the
-                # gateway is holding the connection open.
-                if finish_reason_seen or (label in final_labels and final_content_seen):
-                    if not finish_reason_seen:
-                        stream_idle_timeout = True
-                    break
-                raise LLMProviderTransportError("The model provider stream timed out.") from None
-            if getattr(chunk, "usage", None):
-                usage_seen = chunk.usage
-            choices = getattr(chunk, "choices", None) or []
-            if not choices:
-                continue
-            choice = choices[0]
-            if getattr(choice, "finish_reason", None):
-                finish_reason_seen = str(choice.finish_reason)
-            # Anthropic's signed thinking blocks arrive here rather than on the
-            # delta, and they cannot be rebuilt from text — the signature is
-            # what makes them replayable.
-            provider_fields = getattr(choice, "provider_specific_fields", None)
-            if isinstance(provider_fields, dict):
-                signed_blocks = provider_fields.get("thinking_blocks")
-                if isinstance(signed_blocks, list) and signed_blocks:
-                    thinking_blocks = [
-                        dict(block) for block in signed_blocks if isinstance(block, dict)
-                    ]
-            delta = choice.delta
-            if delta is None:
-                continue
-
-            # Reasoning models that surface chain-of-thought via the dedicated
-            # ``reasoning_content`` (or ``reasoning``) field — e.g. DeepSeek-R1
-            # via certain providers, OpenAI o1/o3 in some compatibility modes
-            # — emit *no* ``delta.content`` during the reasoning phase. Without
-            # this branch the UI would sit frozen for the entire reasoning
-            # duration, then the answer chunk would arrive and the user would
-            # see only the answer with no reasoning trace. Route the reasoning
-            # stream live into the same sub-trace the inline-``<think>``
-            # prelude uses, so both flavors of reasoning model surface
-            # identically. ``saw_pre_label_think`` forces the final cleanup
-            # path to run even when ``binding`` is unset.
-            reasoning_text = getattr(delta, "reasoning_content", None)
-            reasoning_alias = getattr(delta, "reasoning", None)
-            if not reasoning_text and reasoning_alias is not None:
-                reasoning_text = reasoning_alias
-            # Accumulated for every label, not only the pre-label prelude: the
-            # provider wants the whole round's reasoning back, and whether the
-            # trace UI showed it is a display question.
-            if reasoning_text is not None:
-                reasoning_acc.append(str(reasoning_text))
-            if reasoning_text and label is None:
-                output_chars_seen += len(reasoning_text)
-                saw_pre_label_think = True
-                await _open_sub_trace()
-                await stream.thinking(
-                    reasoning_text,
-                    source=source,
-                    stage=stage,
-                    metadata=merge_trace_metadata(iter_meta, {"trace_kind": "llm_chunk"}),
+                response_stream = await asyncio.wait_for(
+                    _create_response_stream(), timeout=idle_timeout_s
                 )
+            except asyncio.TimeoutError:
+                raise LLMProviderTransportError(
+                    "The model provider connection timed out."
+                ) from None
+            stream_iter = response_stream.__aiter__()
+            while True:
+                timeout: float = idle_timeout_s
+                if finish_reason_seen:
+                    if usage is not None and usage_seen is None and not usage_trailer_waited:
+                        timeout = _USAGE_TRAILER_GRACE_TIMEOUT_S
+                        usage_trailer_waited = True
+                    else:
+                        break
+                elif use_short_final_idle_timeout and label in final_labels and final_content_seen:
+                    timeout = _FINAL_LABEL_IDLE_TIMEOUT_S
+                try:
+                    chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=timeout)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    # Terminal enough for the chat UI: the model already sent a
+                    # final-label answer (or an explicit finish_reason), but the
+                    # gateway is holding the connection open.
+                    if finish_reason_seen or (label in final_labels and final_content_seen):
+                        if not finish_reason_seen:
+                            stream_idle_timeout = True
+                        break
+                    raise LLMProviderTransportError(
+                        "The model provider stream timed out."
+                    ) from None
+                if getattr(chunk, "usage", None):
+                    usage_seen = chunk.usage
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                if getattr(choice, "finish_reason", None):
+                    finish_reason_seen = str(choice.finish_reason)
+                # Anthropic's signed thinking blocks arrive here rather than on the
+                # delta, and they cannot be rebuilt from text — the signature is
+                # what makes them replayable.
+                provider_fields = getattr(choice, "provider_specific_fields", None)
+                if isinstance(provider_fields, dict):
+                    signed_blocks = provider_fields.get("thinking_blocks")
+                    if isinstance(signed_blocks, list) and signed_blocks:
+                        thinking_blocks = [
+                            dict(block) for block in signed_blocks if isinstance(block, dict)
+                        ]
+                delta = choice.delta
+                if delta is None:
+                    continue
 
-            if delta.content:
-                text = delta.content
-                if label is None:
-                    await _ingest_pre_label(text)
-                else:
-                    await _emit_text(text)
+                # Reasoning models that surface chain-of-thought via the dedicated
+                # ``reasoning_content`` (or ``reasoning``) field — e.g. DeepSeek-R1
+                # via certain providers, OpenAI o1/o3 in some compatibility modes
+                # — emit *no* ``delta.content`` during the reasoning phase. Without
+                # this branch the UI would sit frozen for the entire reasoning
+                # duration, then the answer chunk would arrive and the user would
+                # see only the answer with no reasoning trace. Route the reasoning
+                # stream live into the same sub-trace the inline-``<think>``
+                # prelude uses, so both flavors of reasoning model surface
+                # identically. ``saw_pre_label_think`` forces the final cleanup
+                # path to run even when ``binding`` is unset.
+                reasoning_text = getattr(delta, "reasoning_content", None)
+                reasoning_alias = getattr(delta, "reasoning", None)
+                if not reasoning_text and reasoning_alias is not None:
+                    reasoning_text = reasoning_alias
+                # Accumulated for every label, not only the pre-label prelude: the
+                # provider wants the whole round's reasoning back, and whether the
+                # trace UI showed it is a display question.
+                if reasoning_text is not None:
+                    emitted_any = True
+                    reasoning_acc.append(str(reasoning_text))
+                if reasoning_text and label is None:
+                    output_chars_seen += len(reasoning_text)
+                    saw_pre_label_think = True
+                    await _open_sub_trace()
+                    await stream.thinking(
+                        reasoning_text,
+                        source=source,
+                        stage=stage,
+                        metadata=merge_trace_metadata(iter_meta, {"trace_kind": "llm_chunk"}),
+                    )
 
-            for tc_delta in getattr(delta, "tool_calls", None) or []:
-                output_chars_seen += tc_acc.feed(tc_delta)
-    finally:
-        close = getattr(response_stream, "close", None)
-        if callable(close):
-            with suppress(Exception):
-                await close()
+                if delta.content:
+                    emitted_any = True
+                    text = delta.content
+                    if label is None:
+                        await _ingest_pre_label(text)
+                    else:
+                        await _emit_text(text)
+
+                for tc_delta in getattr(delta, "tool_calls", None) or []:
+                    emitted_any = True
+                    output_chars_seen += tc_acc.feed(tc_delta)
+            break
+        except Exception as exc:
+            can_retry = (
+                not emitted_any
+                and not getattr(exc, "partial_response", False)
+                and is_transient_transport_error(exc)
+                and attempt < len(retry_delays)
+            )
+            if not can_retry:
+                raise
+            delay = retry_delays[attempt]
+            logger.warning(
+                "Labeled step transport failed before output (attempt %d/%d), retrying in %.1fs: %s",
+                attempt + 1,
+                len(retry_delays) + 1,
+                delay,
+                exc,
+            )
+            await asyncio.sleep(delay)
+        finally:
+            if response_stream is not None:
+                close = getattr(response_stream, "close", None)
+                if callable(close):
+                    with suppress(Exception):
+                        await close()
 
     # Stream ended while still buffering a label. Decide how to resolve:
     #

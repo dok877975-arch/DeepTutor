@@ -82,6 +82,9 @@ from deeptutor.runtime.agentic import (
     run_agentic_loop,
     run_labeled_step,
 )
+from deeptutor.runtime.agentic import (
+    labeled_step as _labeled_step,
+)
 from deeptutor.runtime.agentic.messages import assistant_message
 from deeptutor.runtime.agentic.tool_dispatch import (
     MAX_PARALLEL_TOOL_CALLS,
@@ -2350,6 +2353,7 @@ class ResearchPipeline:
             final_meta=final_meta,
             eager_sub_trace=eager_sub_trace,
             use_short_final_idle_timeout=use_short_final_idle_timeout,
+            transport_retry_delays=_labeled_step.DEFAULT_TRANSPORT_RETRY_DELAYS,
         )
 
     # ------------------------------------------------------------------
