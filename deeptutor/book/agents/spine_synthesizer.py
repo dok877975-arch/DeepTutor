@@ -203,6 +203,7 @@ class SpineSynthesizer(BookAgent):
             user_prompt=user_prompt,
             stage="spine_draft",
             expected_key="chapters",
+            raise_on_error=True,
         )
 
     async def _critique(
@@ -260,6 +261,7 @@ class SpineSynthesizer(BookAgent):
         user_prompt: str,
         stage: str,
         expected_key: str | None = None,
+        raise_on_error: bool = False,
     ) -> dict[str, Any]:
         from deeptutor.services.prompt.language import language_directive
 
@@ -296,6 +298,8 @@ class SpineSynthesizer(BookAgent):
             )
         except Exception as exc:
             logger.warning(f"SpineSynthesizer LLM call ({stage}) failed: {exc}")
+            if raise_on_error:
+                raise
             return {}
 
     # ------------------------------------------------------------------ #

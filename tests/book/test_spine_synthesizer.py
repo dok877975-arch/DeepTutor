@@ -40,6 +40,7 @@ from deeptutor.book.models import (
     SourceChunk,
 )
 from deeptutor.services.config import loader as loader_module
+from deeptutor.services.llm.exceptions import LLMProviderTransportError
 from deeptutor.services.setup.init import DEFAULT_AGENTS_SETTINGS
 
 
@@ -262,6 +263,52 @@ async def test_payload_without_chapters_key_still_yields_fallback_spine(monkeypa
     assert [c.title for c in spine.chapters] == ["Linear Algebra – Overview"]
     # The surviving concept is re-attached to the fallback chapter.
     assert spine.concept_graph.nodes[0].chapter_id == spine.chapters[0].id
+
+
+@pytest.mark.asyncio
+async def test_draft_provider_failure_propagates_instead_of_overview_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider/transport failure on draft must fail synthesis, not emit an Overview stub."""
+
+    async def _boom(self: BaseAgent, **_kwargs: Any):
+        if False:
+            yield ""
+        raise LLMProviderTransportError("Codex transport request failed.")
+
+    monkeypatch.setattr(BaseAgent, "stream_llm", _boom)
+
+    with pytest.raises(LLMProviderTransportError, match="Codex transport request failed"):
+        await SpineSynthesizer().synthesize(
+            book_id="bk_err", proposal=_proposal(), exploration=None
+        )
+
+
+@pytest.mark.asyncio
+async def test_critique_provider_failure_preserves_valid_draft(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once a valid draft exists, a critique failure degrades gracefully to that draft."""
+    draft = _draft_payload()
+    stages: list[str] = []
+
+    async def _stream_llm(self: BaseAgent, **kwargs: Any):
+        stage = str(kwargs.get("stage") or "")
+        stages.append(stage)
+        if stage == "spine_draft":
+            yield json.dumps(draft)
+            return
+        raise LLMProviderTransportError("transient critique drop")
+
+    monkeypatch.setattr(BaseAgent, "stream_llm", _stream_llm)
+
+    agent = SpineSynthesizer()
+    _install_prompts(monkeypatch, agent, _critique_prompts())
+
+    spine = await agent.synthesize(book_id="bk_crit_err", proposal=_proposal(), exploration=None)
+
+    assert stages == ["spine_draft", "spine_critique"]
+    assert [c.title for c in spine.chapters] == ["Vectors", "Matrices"]
 
 
 @pytest.mark.asyncio
