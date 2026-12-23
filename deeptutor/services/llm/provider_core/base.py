@@ -13,6 +13,8 @@ from typing import Any
 
 from loguru import logger
 
+from deeptutor.services.llm.request_compat import is_transient_transport_error
+
 
 @dataclass
 class ToolCallRequest:
@@ -329,7 +331,7 @@ class LLMProvider(ABC):
         message_status = cls._status_code_from_message(err)
         if message_status is not None:
             return message_status in cls._RETRYABLE_HTTP_STATUS_CODES
-        if isinstance(exception, (TimeoutError, ConnectionError)):
+        if exception is not None and is_transient_transport_error(exception):
             return True
         if cls._STALLED_PATTERN.search(err):
             return True

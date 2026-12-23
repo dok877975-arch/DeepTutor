@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from deeptutor.services.llm.exceptions import LLMOperationPaused, LLMProviderTransportError
 from deeptutor.services.llm.provider_core.base import LLMProvider, LLMResponse
 
 
@@ -71,6 +72,7 @@ async def test_missing_optional_sdk_is_not_retried() -> None:
         "stream stalled",
         TimeoutError(),
         ConnectionResetError("peer reset"),
+        LLMProviderTransportError("Codex transport request failed."),
     ],
 )
 async def test_transient_errors_still_retry(error: str | Exception) -> None:
@@ -81,6 +83,16 @@ async def test_transient_errors_still_retry(error: str | Exception) -> None:
     expected_content = error if isinstance(error, str) else f"Error calling LLM: {error}"
     assert response.content == expected_content
     assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_operation_paused_is_never_retried() -> None:
+    provider = _FailingProvider(LLMOperationPaused("the create outcome is unknown"))
+    with pytest.raises(LLMOperationPaused):
+        await provider.chat_with_retry(
+            messages=[{"role": "user", "content": "hello"}], retry_delays=(0.001,)
+        )
+    assert provider.calls == 1
 
 
 @pytest.mark.asyncio
