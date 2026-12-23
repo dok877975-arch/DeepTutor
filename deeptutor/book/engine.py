@@ -363,7 +363,8 @@ class BookEngine:
         self.storage = storage or get_book_storage()
         self.compiler = BookCompiler(
             storage=self.storage,
-            options=compiler_options or CompilerOptions(phase=2),
+            options=compiler_options
+            or CompilerOptions(phase=2, block_concurrency=3, block_retry_attempts=2),
         )
         self._runtimes: dict[str, _BookRuntime] = {}
         self._global_lock = asyncio.Lock()
