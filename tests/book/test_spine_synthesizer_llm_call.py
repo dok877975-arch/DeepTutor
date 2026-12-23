@@ -16,6 +16,7 @@ import pytest
 
 from deeptutor.agents.base_agent import BaseAgent
 from deeptutor.book.agents.spine_synthesizer import SpineSynthesizer
+from deeptutor.services.llm.exceptions import LLMProviderTransportError
 
 
 @pytest.mark.asyncio
@@ -62,6 +63,26 @@ async def test_call_json_returns_an_empty_payload_when_the_call_fails(
     )
 
     assert payload == {}
+
+
+@pytest.mark.asyncio
+async def test_call_json_propagates_error_when_raise_on_error_is_true(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _boom(self: BaseAgent, **_kwargs: Any):
+        if False:
+            yield ""
+        raise LLMProviderTransportError("Codex transport request failed.")
+
+    monkeypatch.setattr(BaseAgent, "stream_llm", _boom)
+
+    with pytest.raises(LLMProviderTransportError, match="Codex transport request failed"):
+        await SpineSynthesizer()._call_json(
+            system_prompt="Design a spine.",
+            user_prompt="About linear algebra.",
+            stage="spine_draft",
+            raise_on_error=True,
+        )
 
 
 @pytest.mark.asyncio
